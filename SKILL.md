@@ -21,7 +21,7 @@ This skill guides setup and use of the ccc multi-account AI agent switcher.
 ### Step 1 — Install
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/ccc-switch.git ~/.ccc-switch
+git clone https://github.com/NTU-Sherlock/ccc-switch.git ~/.ccc-switch
 cd ~/.ccc-switch && bash install.sh
 source ~/.zshrc
 ```

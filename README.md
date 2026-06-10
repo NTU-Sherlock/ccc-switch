@@ -43,7 +43,7 @@ Claude Code and Codex each need to be installed and authenticated independently.
 ## Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/ccc-switch.git ~/.ccc-switch
+git clone https://github.com/NTU-Sherlock/ccc-switch.git ~/.ccc-switch
 cd ~/.ccc-switch
 bash install.sh
 ```
