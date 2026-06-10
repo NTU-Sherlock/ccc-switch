@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# ccc-relay-smart — 自動找最近的 AI 對話，一鍵切換到另一帳號繼續
+# Usage: ccc-relay-smart
+# tmux 綁定：prefix + R → 在當前 pane 執行
+
+set -euo pipefail
+
+CLAUDE1="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+CLAUDE2="${CLAUDE_CONFIG_DIR_2:-$HOME/.claude-2}"
+CODEX_HOMES="${CODEX_ACCOUNT_HOMES_DIR:-$HOME/.codex-homes}"
+CLAUDE_FLAGS="--dangerously-skip-permissions"
+
+# ── 收集所有帳號的最近 session ────────────────────────────────────────────────
+# 輸出格式（tab 分隔）：mtime  type  account  src_home  file
+
+collect_sessions() {
+  # Claude 1
+  [ -d "$CLAUDE1/projects" ] && \
+    find "$CLAUDE1/projects" -name "*.jsonl" 2>/dev/null | while read -r f; do
+      mt=$(stat -f "%m" "$f" 2>/dev/null || stat -c "%Y" "$f" 2>/dev/null || echo 0)
+      printf '%s\tclaude\t1\t%s\t%s\n' "$mt" "$CLAUDE1" "$f"
+    done
+
+  # Claude 2
+  [ -d "$CLAUDE2/projects" ] && \
+    find "$CLAUDE2/projects" -name "*.jsonl" 2>/dev/null | while read -r f; do
+      mt=$(stat -f "%m" "$f" 2>/dev/null || stat -c "%Y" "$f" 2>/dev/null || echo 0)
+      printf '%s\tclaude\t2\t%s\t%s\n' "$mt" "$CLAUDE2" "$f"
+    done
+
+  # Codex server
+  [ -d "$CODEX_HOMES/server/sessions" ] && \
+    find "$CODEX_HOMES/server/sessions" -name "rollout-*.jsonl" 2>/dev/null | while read -r f; do
+      mt=$(stat -f "%m" "$f" 2>/dev/null || stat -c "%Y" "$f" 2>/dev/null || echo 0)
+      printf '%s\tcodex\tserver\t%s\t%s\n' "$mt" "$CODEX_HOMES/server" "$f"
+    done
+
+  # Codex client
+  [ -d "$CODEX_HOMES/client/sessions" ] && \
+    find "$CODEX_HOMES/client/sessions" -name "rollout-*.jsonl" 2>/dev/null | while read -r f; do
+      mt=$(stat -f "%m" "$f" 2>/dev/null || stat -c "%Y" "$f" 2>/dev/null || echo 0)
+      printf '%s\tcodex\tclient\t%s\t%s\n' "$mt" "$CODEX_HOMES/client" "$f"
+    done
+}
+
+# ── 取第一句 user message ─────────────────────────────────────────────────────
+
+claude_preview() {
+  python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    for line in f:
+        try:
+            d = json.loads(line)
+            if d.get('type') == 'user':
+                content = d.get('message', {}).get('content', '')
+                if isinstance(content, str) and content.strip():
+                    print(content.strip()[:55])
+                    sys.exit(0)
+                elif isinstance(content, list):
+                    for c in content:
+                        if isinstance(c, dict) and c.get('type') == 'text':
+                            print(c.get('text','').strip()[:55])
+                            sys.exit(0)
+        except: pass
+" "$1" 2>/dev/null || echo "..."
+}
+
+codex_preview() {
+  python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    for line in f:
+        try:
+            d = json.loads(line)
+            p = d.get('payload', {})
+            content = p.get('content', [])
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get('type') == 'input_text':
+                        txt = c.get('text','').strip()
+                        if txt:
+                            print(txt[:55])
+                            sys.exit(0)
+        except: pass
+" "$1" 2>/dev/null || echo "..."
+}
+
+codex_uuid() {
+  python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    for line in f:
+        try:
+            d = json.loads(line)
+            if d.get('type') == 'session_meta':
+                uid = d.get('payload',{}).get('id','')
+                if uid: print(uid); sys.exit(0)
+        except: pass
+" "$1" 2>/dev/null || echo ""
+}
+
+# ── 時間顯示 ──────────────────────────────────────────────────────────────────
+
+time_ago() {
+  local diff=$(( $(date +%s) - $1 ))
+  if   [ $diff -lt 60 ];    then echo "剛才"
+  elif [ $diff -lt 3600 ];  then echo "$((diff/60)) 分鐘前"
+  elif [ $diff -lt 86400 ]; then echo "$((diff/3600)) 小時前"
+  else                           echo "$((diff/86400)) 天前"
+  fi
+}
+
+# ── 主流程 ────────────────────────────────────────────────────────────────────
+
+# 找最近一筆（跨全部帳號）
+recent=$(collect_sessions | sort -t$'\t' -k1 -rn | head -1)
+
+if [ -z "$recent" ]; then
+  echo "找不到任何 AI session，請先跑過一次 Claude 或 Codex。"
+  exit 1
+fi
+
+IFS=$'\t' read -r mt type account src_home file <<< "$recent"
+
+# 決定 UUID、preview
+if [ "$type" = "claude" ]; then
+  uuid=$(basename "$file" .jsonl)
+  preview=$(claude_preview "$file")
+  src_label="Claude ($account)"
+  cwd_name=$(python3 -c "
+import json
+with open('$file') as f:
+    for line in f:
+        try:
+            import json; d=json.loads(line)
+            if d.get('type')=='user':
+                cwd=d.get('cwd','')
+                print(cwd.split('/')[-1] if cwd else '')
+                break
+        except: pass
+" 2>/dev/null || echo "")
+  [ -n "$cwd_name" ] && src_label="Claude ($account) · $cwd_name"
+
+  if [ "$account" = "1" ]; then
+    dst_label="Claude (2)"; dst_home="$CLAUDE2"
+  else
+    dst_label="Claude (1)"; dst_home="$CLAUDE1"
+  fi
+else
+  uuid=$(codex_uuid "$file")
+  preview=$(codex_preview "$file")
+  src_label="Codex $account"
+  if [ "$account" = "server" ]; then
+    dst_label="Codex client"; dst_home="$CODEX_HOMES/client"
+  else
+    dst_label="Codex server"; dst_home="$CODEX_HOMES/server"
+  fi
+fi
+
+ago=$(time_ago "$mt")
+
+# ── 確認 UI ───────────────────────────────────────────────────────────────────
+
+echo ""
+echo "  ┌──────────────────────────────────────────────────────┐"
+printf "  │  最近對話  %-41s│\n" "（$ago）"
+printf "  │  帳號：%-47s│\n" "$src_label"
+printf "  │  內容：%-47s│\n" "\"$preview\""
+echo "  └──────────────────────────────────────────────────────┘"
+echo ""
+echo -n "  切換到 $dst_label 繼續？(y/N) "
+read -r ans </dev/tty
+echo ""
+[[ "$ans" =~ ^[Yy]$ ]] || { echo "  取消。"; exit 0; }
+
+# ── 執行 relay ────────────────────────────────────────────────────────────────
+
+if [ "$type" = "claude" ]; then
+  rel="${file#$src_home/}"
+  dst_file="$dst_home/$rel"
+  mkdir -p "$(dirname "$dst_file")"
+  cp -p "$file" "$dst_file"
+  echo "  → 啟動 $dst_label..."
+  echo ""
+  exec env CLAUDE_CONFIG_DIR="$dst_home" claude $CLAUDE_FLAGS --resume "$uuid"
+else
+  [ -n "$uuid" ] || { echo "❌ 無法讀取 Codex session UUID"; exit 1; }
+  rel="${file#$src_home/sessions/}"
+  dst_file="$dst_home/sessions/$rel"
+  mkdir -p "$(dirname "$dst_file")"
+  cp -p "$file" "$dst_file"
+  echo "  → 啟動 $dst_label..."
+  echo ""
+  exec env CODEX_HOME="$dst_home" codex resume "$uuid"
+fi

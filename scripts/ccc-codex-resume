@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# ccc-codex-resume — 用另一個 Codex 帳號的額度，resume 某帳號的對話
+# 用途：server (或 client) 額度爆了，把某串對話搬到另一帳號接著做
+# 流程：挑來源帳號 → 挑對話 → 自動在「另一個」帳號 resume（吃它的額度）
+
+set -euo pipefail
+
+CODEX_HOMES="${CODEX_ACCOUNT_HOMES_DIR:-$HOME/.codex-homes}"
+
+fzf_pick() { fzf --height=~15 --border=none --pointer="▌" \
+  --color="pointer:#ff79c6,hl:#bd93f9,hl+:#ff79c6" "$@" 2>/dev/null; }
+
+# 1. 挑來源帳號（要接的對話在哪個帳號）
+from=$(printf '%s\n' server client \
+  | fzf_pick --prompt="來源帳號（對話在這、額度爆了）: ") || exit 0
+[ -n "$from" ] || exit 0
+to=$([ "$from" = server ] && echo client || echo server)
+
+src_sessions="$CODEX_HOMES/$from/sessions"
+[ -d "$src_sessions" ] || { echo "❌ $from 沒有 sessions 目錄"; exit 1; }
+
+# 2. 挑對話（預覽顯示時間 + cwd + 第一句）
+sel=$(find "$src_sessions" -name 'rollout-*.jsonl' 2>/dev/null \
+      | sort -r | head -40 | while read -r f; do
+        meta=$(head -1 "$f" 2>/dev/null | python3 -c "
+import sys,json
+try:
+  d=json.loads(sys.stdin.readline()); p=d.get('payload',{})
+  print(p.get('id',''), '\t', (p.get('cwd','') or '').split('/')[-1])
+except: print('', '\t', '')" 2>/dev/null)
+        uuid=$(printf '%s' "$meta" | cut -f1 | tr -d ' ')
+        cwd=$(printf '%s' "$meta" | cut -f2)
+        ts=$(date -r "$f" "+%m/%d %H:%M")
+        first=$(grep -m1 '"role": *"user"' "$f" 2>/dev/null | python3 -c "
+import sys,json,re
+try:
+  d=json.loads(sys.stdin.readline()); c=d.get('payload',{}).get('content',[])
+  t=' '.join(x.get('text','') for x in c if isinstance(x,dict))
+  print(re.sub(r'\s+',' ',t)[:45])
+except: print('')" 2>/dev/null)
+        [ -n "$uuid" ] && printf '%s\t%s %s  %s\n' "$uuid" "$ts" "$cwd" "$first"
+      done \
+      | fzf_pick --prompt="挑 $from 的對話 → 在 $to resume: " --with-nth=2.. --delimiter='\t') || exit 0
+
+uuid=$(printf '%s' "$sel" | cut -f1)
+[ -n "$uuid" ] || exit 0
+
+# 3. 找到原檔，複製到目標帳號（保留 YYYY/MM/DD 相對路徑）
+src_file=$(find "$src_sessions" -name "*$uuid.jsonl" 2>/dev/null | head -1)
+[ -n "$src_file" ] || { echo "❌ 找不到 session 檔"; exit 1; }
+rel="${src_file#$src_sessions/}"
+dst_file="$CODEX_HOMES/$to/sessions/$rel"
+mkdir -p "$(dirname "$dst_file")"
+cp -p "$src_file" "$dst_file"
+
+echo "✅ 已把 $from 的對話 $uuid 搬進 ${to}，啟動中（吃 ${to} 額度）…"
+echo ""
+exec env CODEX_HOME="$CODEX_HOMES/$to" codex resume "$uuid"

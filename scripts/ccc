@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# ccc — 選擇要執行的 AI coding agent
+# Usage: ccc [path]
+
+set -euo pipefail
+
+TARGET="${1:-.}"
+CODEX_HOMES="${CODEX_ACCOUNT_HOMES_DIR:-$HOME/.codex-homes}"
+CCC_LIB_DIR="${CCC_LIB_DIR:-$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/../lib}"
+
+# ── Auth helpers ───────────────────────────────────────────────────────────────
+
+# 從 auth.json 讀取 email（JWT decode）
+codex_email() {
+  local auth="$CODEX_HOMES/$1/auth.json"
+  [ -f "$auth" ] || { echo "not logged in"; return; }
+  python3 -c "
+import json, base64
+with open('$auth') as f:
+    d = json.load(f)
+t = d.get('tokens', {}).get('id_token', '')
+try:
+    payload = t.split('.')[1] + '==='
+    print(json.loads(base64.b64decode(payload).decode()).get('email', '?'))
+except:
+    print('?')
+" 2>/dev/null
+}
+
+# 用量顯示
+codex_usage() {
+  local home="$CODEX_HOMES/$1"
+  [ -d "$home" ] || { echo ""; return; }
+  node --input-type=module 2>/dev/null <<EOF || true
+import { readLatestUsage } from 'file://$CCC_LIB_DIR/ccc-codex-usage.mjs';
+const u = readLatestUsage('$home');
+if (u) {
+  const s = u.secondary?.used_percent;
+  const p = u.primary?.used_percent;
+  const parts = [s != null ? s+'%w' : '', p != null ? p+'%d' : ''].filter(Boolean);
+  if (parts.length) process.stdout.write(' [' + parts.join('/') + ']');
+}
+EOF
+}
+
+# 確認 token 有效：檢查 refresh_token 存在且 id_token 未到期
+ensure_codex_auth() {
+  local profile="$1"
+  local home="$CODEX_HOMES/$profile"
+  local auth="$home/auth.json"
+
+  local need_login=0
+  if [ ! -f "$auth" ]; then
+    need_login=1
+  else
+    # 同時檢查 refresh_token 存在 + id_token 未到期
+    # 用 && ... || check=$? 避免 set -e 在 python3 回傳非零時靜默退出
+    local check=0
+    python3 -c "
+import json, base64, sys, time
+with open('$auth') as f:
+    d = json.load(f)
+tokens = d.get('tokens', {})
+if not tokens.get('refresh_token', ''):
+    sys.exit(1)
+t = tokens.get('id_token', '')
+try:
+    payload = json.loads(base64.b64decode(t.split('.')[1] + '===').decode())
+    # 提早 60 秒判為過期，給 Codex 刷新留空間
+    if payload.get('exp', 0) < time.time() + 60:
+        sys.exit(2)
+except Exception:
+    pass  # decode 失敗不強制登入，讓 Codex 自己嘗試
+sys.exit(0)
+" 2>/dev/null && check=0 || check=$?
+    if [ "$check" -eq 1 ]; then need_login=1; fi   # 沒有 refresh_token
+    if [ "$check" -eq 2 ]; then need_login=2; fi   # id_token 已過期
+  fi
+
+  if [ "$need_login" -eq 0 ]; then
+    return 0
+  fi
+
+  echo ""
+  if [ "$need_login" -eq 2 ]; then
+    echo "🔑  $profile token 已到期，重新授權..."
+  else
+    echo "🔄  $profile 尚未登入，開始 device auth..."
+  fi
+  echo "    請在瀏覽器確認使用正確帳號後授權"
+  echo ""
+  CODEX_HOME="$home" codex login --device-auth || {
+    echo "❌  登入失敗，請手動執行："
+    echo "    CODEX_HOME=$home codex login --device-auth"
+    exit 1
+  }
+  echo ""
+  echo "✅  $profile 登入完成"
+}
+
+# 啟動 Codex，非正常退出時自動詢問是否重新登入
+launch_codex() {
+  local profile="$1"
+  local target="$2"
+
+  while true; do
+    ensure_codex_auth "$profile"
+    env CODEX_HOME="$CODEX_HOMES/$profile" codex "$target"
+    local exit_code=$?
+
+    [ $exit_code -eq 0 ] && break   # 正常結束
+
+    echo ""
+    echo "⚠  Codex ($profile) 結束（exit $exit_code）"
+    echo -n "   token 失效？重新登入並繼續 (y/N) "
+    read -r ans </dev/tty
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      CODEX_HOME="$CODEX_HOMES/$profile" codex login --device-auth || break
+      echo ""
+      continue
+    fi
+    break
+  done
+}
+
+# Claude 一律 bypass permissions（不再逐次詢問模式）
+CLAUDE_FLAGS="--dangerously-skip-permissions"
+
+# ── 組 menu ─────────────────────────────────────────────────────────────────
+
+server_email=$(codex_email server 2>/dev/null || echo "?")
+client_email=$(codex_email client 2>/dev/null || echo "?")
+server_usage=$(codex_usage server 2>/dev/null || echo "")
+client_usage=$(codex_usage client 2>/dev/null || echo "")
+
+claude2_home="${CLAUDE_CONFIG_DIR_2:-}"
+if [ -n "$claude2_home" ] && [ -d "$claude2_home" ]; then
+  claude2_label="Anthropic Claude Code (2)"
+else
+  claude2_label="Anthropic Claude Code (2)  · 未設定"
+fi
+
+agy_bin="/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+[ -f "$agy_bin" ] && agy_label="Antigravity" || agy_label="Antigravity  · 未安裝"
+
+menu_items=(
+  "Anthropic Claude Code (1)"
+  "$claude2_label"
+  "Claude 接力 · 跨帳號 resume 對話 (1↔2)"
+  "OpenAI Codex  (server)    $server_email$server_usage"
+  "OpenAI Codex  (client)    $client_email$client_usage"
+  "Codex 接力 · 換另一帳號額度 resume 對話"
+  "Google Gemini"
+  "$agy_label"
+)
+
+selected=$(printf '%s\n' "${menu_items[@]}" | fzf \
+  --prompt="選擇要執行的 agent: " \
+  --height=~12 \
+  --border=none \
+  --no-info \
+  --pointer="▌" \
+  --color="pointer:#ff79c6,hl:#bd93f9,hl+:#ff79c6" \
+  2>/dev/null) || exit 0
+
+# ── 啟動 ────────────────────────────────────────────────────────────────────
+
+case "$selected" in
+  "Anthropic Claude Code (1)")
+    cd "$TARGET" || exit 1
+    exec claude $CLAUDE_FLAGS
+    ;;
+  Anthropic\ Claude\ Code\ \(2\)*)
+    if [ -z "$claude2_home" ] || [ ! -d "$claude2_home" ]; then
+      echo "⚠  第二 Claude 帳號未設定"
+      echo "   加到 ~/.zshrc：export CLAUDE_CONFIG_DIR_2=~/.claude-2"
+      echo "   然後跑：CLAUDE_CONFIG_DIR=~/.claude-2 claude"
+      exit 1
+    fi
+    ccc-mirror-config "$claude2_home" >/dev/null 2>&1 || true
+    cd "$TARGET" || exit 1
+    exec env CLAUDE_CONFIG_DIR="$claude2_home" claude $CLAUDE_FLAGS
+    ;;
+  Claude\ 接力*)
+    exec ccc-resume2 "$TARGET"
+    ;;
+  Codex\ 接力*)
+    exec ccc-codex-resume
+    ;;
+  OpenAI\ Codex\ \ \(server\)*)
+    launch_codex server "$TARGET"
+    ;;
+  OpenAI\ Codex\ \ \(client\)*)
+    launch_codex client "$TARGET"
+    ;;
+  "Google Gemini")
+    exec gemini "$TARGET"
+    ;;
+  Antigravity*)
+    if [ ! -f "$agy_bin" ]; then
+      echo "⚠  Antigravity 未安裝或找不到 app"
+      exit 1
+    fi
+    open -a "Antigravity" "$TARGET"
+    ;;
+esac

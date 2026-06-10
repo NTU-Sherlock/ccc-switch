@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# ccc-resume2 — 跨 Claude 帳號 resume 對話（雙向）
+# 用途：某帳號額度爆了，把某串對話搬到另一帳號用它的額度接著做
+# Usage: ccc-resume2 [path]   (path 預設當前目錄)
+
+set -euo pipefail
+
+TARGET="${1:-.}"
+A1="$HOME/.claude"
+A2="${CLAUDE_CONFIG_DIR_2:-$HOME/.claude-2}"
+
+FZF=(fzf --height=~15 --border=none --pointer="▌"
+     --color="pointer:#ff79c6,hl:#bd93f9,hl+:#ff79c6")
+
+# ── 1. 選方向 ────────────────────────────────────────────────────────────────
+dir=$(printf '%s\n' \
+      "用 (2) 額度  ←  resume (1) 的對話" \
+      "用 (1) 額度  ←  resume (2) 的對話" \
+      | "${FZF[@]}" --no-info --prompt="接力方向: " 2>/dev/null) || exit 0
+
+case "$dir" in
+  *"(2) 額度"*) SRC="$A1"; DST="$A2"; src_n=1; dst_n=2 ;;
+  *"(1) 額度"*) SRC="$A2"; DST="$A1"; src_n=2; dst_n=1 ;;
+  *) exit 0 ;;
+esac
+
+# ── 2. 算出 project 目錄 ─────────────────────────────────────────────────────
+abs=$(cd "$TARGET" && pwd)
+proj="${abs//\//-}"
+src_dir="$SRC/projects/$proj"
+dst_dir="$DST/projects/$proj"
+
+[ -d "$src_dir" ] || { echo "❌ 帳號 ($src_n) 沒有這個專案的對話：$src_dir"; exit 1; }
+
+# ── 3. 挑要 resume 的對話（預覽第一句 user 訊息）───────────────────────────────
+sel=$(ls -t "$src_dir"/*.jsonl 2>/dev/null | while read -r f; do
+        id=$(basename "$f" .jsonl)
+        ts=$(date -r "$f" "+%m/%d %H:%M")
+        first=$(grep -m1 '"role":"user"' "$f" 2>/dev/null \
+                | python3 -c "import sys,json;
+try:
+  d=json.loads(sys.stdin.readline());
+  c=d.get('message',{}).get('content',d.get('content',''));
+  t=c if isinstance(c,str) else ' '.join(p.get('text','') for p in c if isinstance(p,dict));
+  print(t.replace(chr(10),' ')[:50])
+except: print('')" 2>/dev/null)
+        printf '%s\t%s  %s\n' "$id" "$ts" "$first"
+      done \
+      | "${FZF[@]}" --with-nth=2.. --delimiter='\t' \
+            --prompt="挑要 resume 的帳號($src_n)對話: " 2>/dev/null) || exit 0
+
+id=$(printf '%s' "$sel" | cut -f1)
+[ -n "$id" ] || exit 0
+
+# ── 4. 複製 jsonl 到目標帳號 → 用目標額度 resume ──────────────────────────────
+mkdir -p "$dst_dir"
+cp -p "$src_dir/$id.jsonl" "$dst_dir/$id.jsonl"
+echo "✅ 對話 ${id}：帳號(${src_n}) → 帳號(${dst_n})，啟動中（吃帳號(${dst_n})額度）…"
+echo ""
+
+cd "$TARGET" || exit 1
+# 主帳號(~/.claude)是預設目錄：絕不可設 CLAUDE_CONFIG_DIR，
+# 否則 Claude 會去找雜湊版 Keychain 條目（空的）→ 每次重登。
+# 裸跑才會用回主帳號真正的 "Claude Code-credentials" token。
+if [ "$DST" = "$HOME/.claude" ]; then
+  exec claude --dangerously-skip-permissions --resume "$id"
+else
+  exec env CLAUDE_CONFIG_DIR="$DST" claude --dangerously-skip-permissions --resume "$id"
+fi
